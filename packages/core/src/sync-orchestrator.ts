@@ -1,0 +1,139 @@
+export interface SyncOrchestratorControls<Arg> {
+    requestFollowUp: (nextArg?: Arg) => void;
+}
+
+interface CreateSyncOrchestratorOptions<Arg, Result> {
+    runCycle: (arg: Arg, controls: SyncOrchestratorControls<Arg>) => Promise<Result>;
+    onQueueStateChange?: (queued: boolean) => void;
+    onDrained?: () => void;
+    onQueuedRunComplete?: (result: Result) => void;
+    onQueuedRunError?: (error: unknown) => void;
+    /** Delay before a queued follow-up cycle starts, derived from how long the
+     *  finished cycle took. Slow cycles (large datasets, slow storage) otherwise
+     *  chain back-to-back and starve user interactions between them. */
+    getFollowUpDelayMs?: (lastCycleDurationMs: number) => number;
+}
+
+export interface SyncOrchestrator<Arg, Result> {
+    run: (arg: Arg) => Promise<Result>;
+    requestFollowUp: (nextArg?: Arg) => void;
+    clearFollowUp: () => void;
+    reset: () => void;
+    getState: () => { inFlight: boolean; queued: boolean };
+}
+
+export const createSyncOrchestrator = <Arg, Result>(
+    options: CreateSyncOrchestratorOptions<Arg, Result>,
+): SyncOrchestrator<Arg, Result> => {
+    const { runCycle, onQueueStateChange, onDrained, onQueuedRunComplete, onQueuedRunError, getFollowUpDelayMs } = options;
+    let inFlight: Promise<Result> | null = null;
+    let queued = false;
+    let queuedArg: Arg | undefined;
+    let followUpTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cancelFollowUpTimer = () => {
+        if (followUpTimer) {
+            clearTimeout(followUpTimer);
+            followUpTimer = null;
+        }
+    };
+
+    const setQueued = (next: boolean) => {
+        if (queued === next) return;
+        queued = next;
+        onQueueStateChange?.(next);
+    };
+
+    const requestFollowUp = (nextArg?: Arg) => {
+        if (nextArg !== undefined) queuedArg = nextArg;
+        setQueued(true);
+    };
+
+    const clearFollowUp = () => {
+        cancelFollowUpTimer();
+        queuedArg = undefined;
+        setQueued(false);
+    };
+
+    const run = (arg: Arg): Promise<Result> => {
+        if (inFlight) {
+            requestFollowUp(arg);
+            return inFlight;
+        }
+
+        cancelFollowUpTimer();
+        setQueued(false);
+        const cycleArg = queuedArg ?? arg;
+        queuedArg = undefined;
+        const cycleStartedAt = Date.now();
+
+        let resolveDeferred!: (value: Result) => void;
+        let rejectDeferred!: (error: unknown) => void;
+        const current = new Promise<Result>((resolve, reject) => {
+            resolveDeferred = resolve;
+            rejectDeferred = reject;
+        });
+        inFlight = current;
+        try {
+            void runCycle(cycleArg, {
+                requestFollowUp: (nextArg?: Arg) => requestFollowUp(nextArg ?? cycleArg),
+            }).then(
+                (result) => resolveDeferred(result),
+                (error) => rejectDeferred(error),
+            );
+        } catch (error) {
+            rejectDeferred(error);
+        }
+
+        current.finally(() => {
+            if (inFlight !== current) return;
+            inFlight = null;
+
+            if (!queued) {
+                onDrained?.();
+                return;
+            }
+
+            const startQueuedRun = () => {
+                followUpTimer = null;
+                // A direct run() during the delay window already consumed the queue.
+                if (inFlight || !queued) return;
+                const nextArg = queuedArg ?? cycleArg;
+                setQueued(false);
+                queuedArg = undefined;
+                void run(nextArg)
+                    .then((result) => {
+                        onQueuedRunComplete?.(result);
+                    })
+                    .catch((error) => {
+                        onQueuedRunError?.(error);
+                    });
+            };
+
+            const delayMs = getFollowUpDelayMs?.(Date.now() - cycleStartedAt) ?? 0;
+            if (delayMs > 0) {
+                followUpTimer = setTimeout(startQueuedRun, delayMs);
+                return;
+            }
+            startQueuedRun();
+        });
+
+        return current;
+    };
+
+    return {
+        run,
+        requestFollowUp,
+        clearFollowUp,
+        reset: () => {
+            cancelFollowUpTimer();
+            inFlight = null;
+            queuedArg = undefined;
+            setQueued(false);
+        },
+        getState: () => ({
+            inFlight: !!inFlight,
+            queued,
+        }),
+    };
+};

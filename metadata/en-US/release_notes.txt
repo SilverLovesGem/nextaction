@@ -1,0 +1,5 @@
+- Arrange Today's Focus by hand and sync its order.
+- Include or exclude contexts and tags, with Any/All matching.
+- Browse and restore archived projects; move completed or archived items in bulk.
+- Control natural-language dates and per-task reminders.
+- Mobile sync credentials are safer, with more reliable capture, notifications, keyboards, recurrence, and large-library storage.

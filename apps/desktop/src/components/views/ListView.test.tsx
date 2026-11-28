@@ -1,0 +1,761 @@
+import { act, fireEvent, render, waitFor, within } from '@testing-library/react';
+import type { Task } from '@mindwtr/core';
+import { useTaskStore } from '@mindwtr/core';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { LanguageProvider } from '../../contexts/language-context';
+import { KeybindingProvider } from '../../contexts/keybinding-context';
+import { useUiStore } from '../../store/ui-store';
+import { restoreDeletedTasksWithFeedback } from './list/useListSelection';
+import { ListView, reportArchivedTaskQueryFailure } from './ListView';
+import { selectToolbarOption } from '../../test/toolbar-select';
+
+const reportErrorMock = vi.hoisted(() => vi.fn());
+
+vi.mock('../../lib/report-error', () => ({
+  reportError: reportErrorMock,
+}));
+
+const initialTaskState = useTaskStore.getState();
+const initialUiState = useUiStore.getState();
+const now = new Date().toISOString();
+const referenceViewStateStorageKey = 'mindwtr:view:reference:v1';
+
+const makeTask = (id: string, overrides: Partial<Task> = {}): Task => ({
+  id,
+  title: `Task ${id}`,
+  status: 'next',
+  tags: [],
+  contexts: [],
+  createdAt: now,
+  updatedAt: now,
+  ...overrides,
+});
+
+const renderStaticListView = (statusFilter: 'inbox' | 'done', title: string) =>
+  renderToStaticMarkup(
+    <LanguageProvider>
+      <KeybindingProvider currentView={statusFilter} onNavigate={() => {}}>
+        <ListView title={title} statusFilter={statusFilter} />
+      </KeybindingProvider>
+    </LanguageProvider>
+  );
+
+const renderListView = (statusFilter: 'inbox' | 'next' | 'waiting' | 'someday' | 'done' | 'archived' | 'reference' = 'next', title = 'Next') =>
+  render(
+    <LanguageProvider>
+      <KeybindingProvider currentView={statusFilter} onNavigate={() => {}}>
+        <ListView title={title} statusFilter={statusFilter} />
+      </KeybindingProvider>
+    </LanguageProvider>
+  );
+
+describe('ListView', () => {
+  beforeEach(() => {
+    reportErrorMock.mockReset();
+    window.localStorage.removeItem(referenceViewStateStorageKey);
+
+    useTaskStore.setState(initialTaskState, true);
+    useUiStore.setState(initialUiState, true);
+
+    useTaskStore.setState({
+      _allTasks: [],
+      _allProjects: [],
+      _allAreas: [],
+      settings: {},
+      lastDataChangeAt: 0,
+    });
+    useUiStore.setState((state) => ({
+      ...state,
+      listFilters: {
+        criteria: {},
+        open: false,
+      },
+      listOptions: {
+        showDetails: false,
+        nextGroupBy: 'none',
+        referenceGroupBy: 'area',
+        focusTop3Only: false,
+      },
+      projectView: {
+        selectedProjectId: null,
+      },
+      editingTaskId: null,
+      expandedTaskIds: {},
+    }));
+  });
+
+  it('renders the view title', () => {
+    const html = renderStaticListView('inbox', 'Inbox');
+    expect(html).toContain('Inbox');
+  });
+
+  it('does not render local search input in inbox view', () => {
+    const html = renderStaticListView('inbox', 'Inbox');
+    expect(html).not.toContain('data-view-filter-input');
+  });
+
+  it('uses a compact one-line quick-add hint in the inbox list footer', () => {
+    const { getByRole, getByText, queryByPlaceholderText, queryByText } = renderListView('inbox', 'Inbox');
+
+    expect(queryByPlaceholderText(/Add Task/i)).toBeInTheDocument();
+    expect(getByText('Try: Call mom /due:tomorrow 5pm @phone #family')).toBeInTheDocument();
+    expect(getByRole('button', { name: 'Quick Add syntax help' })).toHaveAttribute(
+      'title',
+      expect.stringContaining('/start:<when>')
+    );
+    expect(queryByText(/Quick add supports/)).not.toBeInTheDocument();
+  });
+
+  it('keeps Mind Sweep open when the first capture populates an empty inbox', async () => {
+    const addTask = vi.fn(async (title: string, initialProps?: Partial<Task>) => {
+      const task = makeTask('captured', {
+        title,
+        status: initialProps?.status ?? 'inbox',
+      });
+      useTaskStore.setState({
+        tasks: [task],
+        _allTasks: [task],
+        lastDataChangeAt: 1,
+      });
+      return { success: true, task };
+    });
+    useTaskStore.setState({ addTask, tasks: [], _allTasks: [] });
+
+    const { getByRole } = renderListView('inbox', 'Inbox');
+    fireEvent.click(getByRole('button', { name: /mind sweep/i }));
+
+    const introDialog = getByRole('dialog');
+    fireEvent.click(within(introDialog).getByRole('button', { name: /start/i }));
+    const input = within(introDialog).getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'First captured thought' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(addTask).toHaveBeenCalledWith('First captured thought', { status: 'inbox' });
+      expect(getByRole('dialog')).toBeInTheDocument();
+      expect(within(getByRole('dialog')).getByText('First captured thought')).toBeInTheDocument();
+    });
+  });
+
+  it.each([
+    ['next', 'Next'],
+    ['waiting', 'Waiting'],
+    ['someday', 'Someday'],
+    ['reference', 'Reference'],
+  ] as const)('does not render the inline quick-add composer in the %s view', (statusFilter, title) => {
+    const { queryByPlaceholderText, queryByText } = renderListView(statusFilter, title);
+
+    expect(queryByPlaceholderText(/Add Task/i)).not.toBeInTheDocument();
+    expect(queryByText('Try: Call mom /due:tomorrow 5pm @phone #family')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['next', 'Next'],
+    ['waiting', 'Waiting'],
+    ['someday', 'Someday'],
+    ['reference', 'Reference'],
+  ] as const)('does not show a contextual empty-state add action in the %s view', (statusFilter, title) => {
+    const { queryByRole } = renderListView(statusFilter, title);
+
+    expect(queryByRole('button', { name: 'Add Task' })).not.toBeInTheDocument();
+  });
+
+  it('renders local search input in done view', () => {
+    const html = renderStaticListView('done', 'Done');
+    expect(html).toContain('data-view-filter-input');
+  });
+
+  it.each([
+    ['waiting', 'Waiting'],
+    ['someday', 'Someday'],
+  ] as const)('opens the default quick-add pane from the %s view using a', (statusFilter, title) => {
+    const quickAddListener = vi.fn();
+    window.addEventListener('mindwtr:quick-add', quickAddListener);
+
+    renderListView(statusFilter, title);
+
+    fireEvent.keyDown(window, { key: 'a' });
+
+    expect(quickAddListener).toHaveBeenCalledTimes(1);
+    expect((quickAddListener.mock.calls[0]?.[0] as CustomEvent).detail).toBeUndefined();
+
+    window.removeEventListener('mindwtr:quick-add', quickAddListener);
+  });
+
+  it('keeps future-start inbox tasks visible while hiding future-start next actions', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-04-16T10:00:00Z'));
+
+      useTaskStore.setState({
+        _allTasks: [
+          makeTask('inbox-future', {
+            title: 'Future inbox task',
+            status: 'inbox',
+            startTime: '2026-04-20',
+          }),
+          makeTask('next-future', {
+            title: 'Future next task',
+            status: 'next',
+            startTime: '2026-04-20',
+          }),
+        ],
+        lastDataChangeAt: 1,
+      });
+
+      const inbox = renderListView('inbox', 'Inbox');
+      expect(inbox.queryByText('Future inbox task')).toBeInTheDocument();
+      inbox.unmount();
+
+      const next = renderListView('next', 'Next');
+      expect(next.queryByText('Future next task')).not.toBeInTheDocument();
+      next.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('always defers a due-only recurring chore out of Next, with no notice or Show control', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-07-14T10:00:00Z'));
+
+      // The #867 shape: a bimonthly chore respawned by "repeat after completion"
+      // carries a future due date and no start date. Focus already defers it;
+      // Next used to show it the moment it was recreated. The stale synced
+      // setting from pre-1.1.5 devices must not resurrect the reveal (#900).
+      useTaskStore.setState({
+        _allTasks: [
+          makeTask('chore', {
+            title: 'Descale the kettle',
+            status: 'next',
+            dueDate: '2026-09-14',
+            recurrence: 'monthly',
+          }),
+          makeTask('actionable', { title: 'Email the plumber', status: 'next' }),
+        ],
+        settings: { appearance: { showFutureStarts: true } },
+        lastDataChangeAt: 1,
+      });
+
+      const deferred = renderListView('next', 'Next');
+      expect(deferred.queryByText('Email the plumber')).toBeInTheDocument();
+      expect(deferred.queryByText('Descale the kettle')).not.toBeInTheDocument();
+      expect(deferred.queryByText(/hidden \(future start\)/)).not.toBeInTheDocument();
+      expect(deferred.queryByText(/future-start task(s)? shown/)).not.toBeInTheDocument();
+      deferred.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not show filtering feedback after a background task refresh settles', async () => {
+    useTaskStore.setState({
+      _allTasks: [makeTask('1')],
+      lastDataChangeAt: 1,
+    });
+
+    const { queryByText } = renderListView();
+    expect(queryByText('Filtering...')).not.toBeInTheDocument();
+
+    act(() => {
+      useTaskStore.setState({
+        _allTasks: [makeTask('1'), makeTask('2')],
+        lastDataChangeAt: 2,
+      });
+    });
+
+    await waitFor(() => {
+      expect(queryByText('Filtering...')).not.toBeInTheDocument();
+    });
+  });
+
+  it('defaults reference tasks to area grouping', () => {
+    useTaskStore.setState({
+      _allAreas: [{ id: 'area-1', name: 'Work', color: '#2563eb', order: 0, createdAt: now, updatedAt: now }],
+      _allTasks: [
+        makeTask('1', { title: 'Work reference', status: 'reference', areaId: 'area-1' }),
+        makeTask('2', { title: 'Loose reference', status: 'reference' }),
+      ],
+      lastDataChangeAt: 1,
+    });
+
+    const { getByRole, queryByText } = renderListView('reference', 'Reference');
+
+    expect(getByRole('combobox', { name: 'Group' })).toHaveTextContent('Area');
+    expect(queryByText('Work')).toBeInTheDocument();
+    expect(queryByText('General')).toBeInTheDocument();
+  });
+
+  it('groups reference tasks by each tag when tag grouping is selected', () => {
+    useTaskStore.setState({
+      _allTasks: [
+        makeTask('1', { title: 'Dual-tag reference', status: 'reference', tags: ['#alpha', '#beta'] }),
+        makeTask('2', { title: 'Untagged reference', status: 'reference' }),
+      ],
+      lastDataChangeAt: 1,
+    });
+    useUiStore.setState((state) => ({
+      ...state,
+      listOptions: {
+        ...state.listOptions,
+        referenceGroupBy: 'tag',
+      },
+    }));
+
+    const { getAllByText, queryByText } = renderListView('reference', 'Reference');
+
+    expect(queryByText('#alpha')).toBeInTheDocument();
+    expect(queryByText('#beta')).toBeInTheDocument();
+    expect(queryByText('No tags')).toBeInTheDocument();
+    expect(getAllByText('Dual-tag reference')).toHaveLength(2);
+  });
+
+  it('groups inbox tasks by each tag when tag grouping is selected', () => {
+    useTaskStore.setState({
+      _allTasks: [
+        makeTask('1', { title: 'Dual-tag inbox', status: 'inbox', tags: ['#alpha', '#beta'] }),
+        makeTask('2', { title: 'Untagged inbox', status: 'inbox' }),
+      ],
+      lastDataChangeAt: 1,
+    });
+    useUiStore.setState((state) => ({
+      ...state,
+      listOptions: {
+        ...state.listOptions,
+        nextGroupBy: 'tag',
+      },
+    }));
+
+    const { getAllByText, getByRole, queryByText } = renderListView('inbox', 'Inbox');
+
+    expect(getByRole('combobox', { name: 'Group' })).toHaveTextContent('Tags');
+    expect(queryByText('#alpha')).toBeInTheDocument();
+    expect(queryByText('#beta')).toBeInTheDocument();
+    expect(queryByText('No tags')).toBeInTheDocument();
+    expect(getAllByText('Dual-tag inbox')).toHaveLength(2);
+  });
+
+  it('groups reference tasks by context when context grouping is selected', () => {
+    useTaskStore.setState({
+      _allTasks: [
+        makeTask('1', { title: 'Work reference', status: 'reference', contexts: ['@work'] }),
+        makeTask('2', { title: 'Home reference', status: 'reference', contexts: ['@home'] }),
+        makeTask('3', { title: 'Loose reference', status: 'reference' }),
+      ],
+      lastDataChangeAt: 1,
+    });
+    useUiStore.setState((state) => ({
+      ...state,
+      listOptions: {
+        ...state.listOptions,
+        referenceGroupBy: 'context',
+      },
+    }));
+
+    const { getByRole, queryByText } = renderListView('reference', 'Reference');
+
+    expect(getByRole('combobox', { name: 'Group' })).toHaveTextContent('Context');
+    expect(queryByText('@home')).toBeInTheDocument();
+    expect(queryByText('@work')).toBeInTheDocument();
+    expect(queryByText('No context')).toBeInTheDocument();
+  });
+
+  it('persists collapsed reference groups by grouping mode', () => {
+    useTaskStore.setState({
+      _allTasks: [
+        makeTask('1', { title: 'Work reference', status: 'reference', contexts: ['@work'] }),
+        makeTask('2', { title: 'Home reference', status: 'reference', contexts: ['@home'] }),
+      ],
+      lastDataChangeAt: 1,
+    });
+    useUiStore.setState((state) => ({
+      ...state,
+      listOptions: {
+        ...state.listOptions,
+        referenceGroupBy: 'context',
+      },
+    }));
+
+    const firstRender = renderListView('reference', 'Reference');
+    const workGroup = firstRender.getByRole('button', { name: /@work\s*1/i });
+
+    fireEvent.click(workGroup);
+
+    expect(firstRender.getByRole('button', { name: /@work\s*1/i })).toHaveAttribute('aria-expanded', 'false');
+    expect(firstRender.queryByText('Work reference')).not.toBeInTheDocument();
+    expect(firstRender.getByText('Home reference')).toBeInTheDocument();
+
+    const persisted = JSON.parse(window.localStorage.getItem(referenceViewStateStorageKey) ?? '{}') as {
+      collapsedGroups?: Record<string, string[]>;
+    };
+    expect(persisted.collapsedGroups?.context).toEqual(['context:@work']);
+    expect(persisted.collapsedGroups?.tag ?? []).toEqual([]);
+
+    selectToolbarOption('Group', 'Tags', firstRender);
+    expect(firstRender.getByRole('button', { name: /No tags\s*2/i })).toHaveAttribute('aria-expanded', 'true');
+
+    selectToolbarOption('Group', 'Context', firstRender);
+    firstRender.unmount();
+
+    const secondRender = renderListView('reference', 'Reference');
+    expect(secondRender.getByRole('button', { name: /@work\s*1/i })).toHaveAttribute('aria-expanded', 'false');
+    expect(secondRender.queryByText('Work reference')).not.toBeInTheDocument();
+    expect(secondRender.getByText('Home reference')).toBeInTheDocument();
+  });
+
+  it('collapses expanded task details when page details are turned off', async () => {
+    const expandedTask = makeTask('1', {
+      title: 'Expanded task',
+      description: 'Expanded task note',
+    });
+    useTaskStore.setState({
+      _allTasks: [expandedTask],
+      lastDataChangeAt: 1,
+    });
+    useUiStore.setState((state) => ({
+      ...state,
+      listOptions: {
+        ...state.listOptions,
+        showDetails: true,
+      },
+      expandedTaskIds: { '1': true },
+    }));
+
+    const { getByRole, queryByText } = renderListView();
+
+    expect(queryByText('Expanded task note')).toBeInTheDocument();
+
+    fireEvent.click(getByRole('button', { name: /^details$/i }));
+
+    await waitFor(() => {
+      expect(queryByText('Expanded task note')).not.toBeInTheDocument();
+      expect(useUiStore.getState().listOptions.showDetails).toBe(false);
+      expect(useUiStore.getState().expandedTaskIds).toEqual({});
+    });
+  });
+
+  it('applies token filters from the UI store', async () => {
+    useTaskStore.setState({
+      _allTasks: [
+        makeTask('1', { title: 'Work task', contexts: ['@work'] }),
+        makeTask('2', { title: 'Home task', contexts: ['@home'] }),
+      ],
+      lastDataChangeAt: 1,
+    });
+
+    const { queryByText } = renderListView();
+
+    act(() => {
+      useUiStore.getState().setListFilters({ criteria: { contexts: ['@work'] } });
+    });
+
+    await waitFor(() => {
+      expect(queryByText('Work task')).toBeInTheDocument();
+      expect(queryByText('Home task')).not.toBeInTheDocument();
+    });
+  });
+
+  it('selects and clears all visible tasks from the shared list toolbar', async () => {
+    useTaskStore.setState({
+      _allTasks: [
+        makeTask('1', { title: 'First visible task' }),
+        makeTask('2', { title: 'Second visible task' }),
+      ],
+      lastDataChangeAt: 1,
+    });
+
+    const { getAllByRole, getByRole } = renderListView();
+
+    fireEvent.click(getByRole('button', { name: 'Select' }));
+    fireEvent.click(getByRole('button', { name: 'Select All' }));
+
+    await waitFor(() => {
+      expect(getAllByRole('checkbox', { name: 'Select task' }).map((checkbox) => (
+        (checkbox as HTMLInputElement).checked
+      ))).toEqual([true, true]);
+    });
+
+    fireEvent.click(getByRole('button', { name: 'Clear' }));
+
+    expect(getAllByRole('checkbox', { name: 'Select task' }).map((checkbox) => (
+      (checkbox as HTMLInputElement).checked
+    ))).toEqual([false, false]);
+  });
+
+  it('moves selected tasks to Trash immediately without a confirmation dialog', async () => {
+    const batchDeleteTasks = vi.fn(async () => ({ success: true }));
+    useTaskStore.setState({
+      _allTasks: [
+        makeTask('1', { title: 'First deletable task' }),
+        makeTask('2', { title: 'Second deletable task' }),
+      ],
+      batchDeleteTasks,
+      lastDataChangeAt: 1,
+    });
+
+    const { getByRole, queryByRole } = renderListView();
+
+    fireEvent.click(getByRole('button', { name: 'Select' }));
+    fireEvent.click(getByRole('button', { name: 'Select All' }));
+    fireEvent.click(getByRole('button', { name: 'Delete' }));
+
+    await waitFor(() => {
+      expect(batchDeleteTasks).toHaveBeenCalledWith(['1', '2']);
+    });
+    expect(queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('selects a visible range with shift-click in selection mode', async () => {
+    useTaskStore.setState({
+      _allTasks: [
+        makeTask('1', { title: 'First range task' }),
+        makeTask('2', { title: 'Second range task' }),
+        makeTask('3', { title: 'Third range task' }),
+        makeTask('4', { title: 'Fourth range task' }),
+      ],
+      lastDataChangeAt: 1,
+    });
+
+    const { getAllByRole, getByRole } = renderListView();
+
+    fireEvent.click(getByRole('button', { name: 'Select' }));
+    const checkboxes = getAllByRole('checkbox', { name: 'Select task' });
+    fireEvent.click(checkboxes[0]);
+    fireEvent.click(checkboxes[2], { shiftKey: true });
+
+    await waitFor(() => {
+      expect(getAllByRole('checkbox', { name: 'Select task' }).map((checkbox) => (
+        (checkbox as HTMLInputElement).checked
+      ))).toEqual([true, true, true, false]);
+    });
+  });
+
+  it('does not scroll back to the selected row after a background refresh', async () => {
+    const scrollIntoViewMock = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: scrollIntoViewMock,
+    });
+
+    useTaskStore.setState({
+      _allTasks: [makeTask('1'), makeTask('2')],
+      lastDataChangeAt: 1,
+    });
+
+    const { queryByText } = renderListView();
+
+    await waitFor(() => {
+      expect(queryByText('Task 2')).toBeInTheDocument();
+    });
+
+    scrollIntoViewMock.mockClear();
+
+    act(() => {
+      useTaskStore.setState({
+        _allTasks: [makeTask('1'), makeTask('2'), makeTask('3')],
+        lastDataChangeAt: 2,
+      });
+    });
+
+    await waitFor(() => {
+      expect(queryByText('Task 3')).toBeInTheDocument();
+    });
+
+    expect(scrollIntoViewMock).not.toHaveBeenCalled();
+  });
+
+  it('shows an error toast when loading archived tasks fails', () => {
+    const showToast = vi.fn();
+
+    reportArchivedTaskQueryFailure(new Error('disk read failed'), showToast);
+
+    expect(reportErrorMock).toHaveBeenCalledWith('Failed to load archived tasks', expect.any(Error));
+    expect(showToast).toHaveBeenCalledWith('Failed to load archived tasks', 'error');
+  });
+
+  it('shows an error toast when a batch undo restore returns a failed result', async () => {
+    const showToast = vi.fn();
+
+    await restoreDeletedTasksWithFeedback(
+      ['1', '2'],
+      vi.fn()
+        .mockResolvedValueOnce({ success: true })
+        .mockResolvedValueOnce({ success: false, error: 'Task not found' }),
+      showToast,
+    );
+
+    expect(reportErrorMock).toHaveBeenCalledWith('Failed to restore deleted tasks', expect.any(Error));
+    expect(showToast).toHaveBeenCalledWith('Task not found', 'error');
+  });
+
+  it('does not show an error toast when batch undo restore succeeds', async () => {
+    const showToast = vi.fn();
+
+    await restoreDeletedTasksWithFeedback(
+      ['1', '2'],
+      vi.fn().mockResolvedValue({ success: true }),
+      showToast,
+    );
+
+    expect(reportErrorMock).not.toHaveBeenCalled();
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('uses the current area filter in the inline inbox composer when default area mode is active', async () => {
+    const addTask = vi.fn().mockResolvedValue({ success: true });
+    const areas = [
+      {
+        id: 'area-home',
+        name: 'Home',
+        color: '#10b981',
+        order: 0,
+        createdAt: '2026-07-01T00:00:00.000Z',
+        updatedAt: '2026-07-01T00:00:00.000Z',
+      },
+      {
+        id: 'area-work',
+        name: 'Work',
+        color: '#3b82f6',
+        order: 1,
+        createdAt: '2026-07-01T00:00:00.000Z',
+        updatedAt: '2026-07-01T00:00:00.000Z',
+      },
+    ];
+
+    useTaskStore.setState({
+      addTask,
+      areas,
+      _allAreas: areas,
+      settings: {
+        quickAddAutoClean: true,
+        filters: { areaId: 'area-work' },
+        gtd: { defaultAreaMode: 'active', defaultAreaId: 'area-home' },
+      },
+    });
+
+    const { container, getByRole } = renderListView('inbox', 'Inbox');
+    const input = getByRole('combobox', { name: 'Add Task' });
+
+    await act(async () => {
+      fireEvent.change(input, { target: { value: 'Area filtered task' } });
+    });
+
+    const form = container.querySelector('form');
+    expect(form).not.toBeNull();
+    await act(async () => {
+      fireEvent.submit(form!);
+    });
+
+    expect(addTask).toHaveBeenCalledWith('Area filtered task', expect.objectContaining({
+      areaId: 'area-work',
+      status: 'inbox',
+    }));
+  });
+
+  it('applies trailing date NLP in the desktop inline inbox quick add', async () => {
+    const addTask = vi.fn().mockResolvedValue({ success: true });
+    const now = new Date('2026-04-16T10:00:00Z');
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(now);
+
+      useTaskStore.setState({
+        addTask,
+        settings: { quickAddAutoClean: true },
+      });
+
+      const { container, getByRole } = renderListView('inbox', 'Inbox');
+
+      const input = getByRole('combobox', { name: 'Add Task' });
+      await act(async () => {
+        fireEvent.change(input, { target: { value: 'Tax deadline — April 15' } });
+      });
+
+      const form = container.querySelector('form');
+      expect(form).not.toBeNull();
+      await act(async () => {
+        fireEvent.submit(form!);
+      });
+
+      expect(addTask).toHaveBeenCalledWith('Tax deadline', expect.objectContaining({
+        dueDate: '2027-04-15',
+        status: 'inbox',
+      }));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not show the focus star in desktop inline quick add', () => {
+    const { queryByRole } = renderListView('next', 'Next');
+
+    expect(queryByRole('button', { name: /add to today's focus/i })).toBeNull();
+  });
+
+  it.each([
+    ['done', 'Completed'],
+    ['waiting', 'Waiting'],
+    ['someday', 'Someday'],
+  ] as const)('offers a Filters toggle in the %s toolbar', (statusFilter, title) => {
+    const { getByRole } = renderListView(statusFilter, title);
+
+    expect(getByRole('button', { name: 'Filters' })).toBeInTheDocument();
+  });
+
+  it.each([
+    ['inbox', 'Inbox'],
+    ['reference', 'Reference'],
+  ] as const)('does not offer a Filters toggle in the %s toolbar', (statusFilter, title) => {
+    const { queryByRole } = renderListView(statusFilter, title);
+
+    expect(queryByRole('button', { name: 'Filters' })).not.toBeInTheDocument();
+  });
+
+  it('toggles the completed-list filter panel from the toolbar button', async () => {
+    useTaskStore.setState({
+      _allTasks: [makeTask('1', { title: 'Filed task', status: 'done', contexts: ['@work'] })],
+      lastDataChangeAt: 1,
+    });
+
+    const { getByRole, queryByText } = renderListView('done', 'Completed');
+
+    expect(queryByText('Contexts & tags')).not.toBeInTheDocument();
+
+    fireEvent.click(getByRole('button', { name: 'Filters' }));
+    await waitFor(() => {
+      expect(queryByText('Contexts & tags')).toBeInTheDocument();
+    });
+
+    fireEvent.click(getByRole('button', { name: 'Filters' }));
+    await waitFor(() => {
+      expect(queryByText('Contexts & tags')).not.toBeInTheDocument();
+    });
+  });
+
+  it('narrows the completed list when a context chip is selected in the panel', async () => {
+    useTaskStore.setState({
+      _allTasks: [
+        makeTask('1', { title: 'Work done task', status: 'done', contexts: ['@work'] }),
+        makeTask('2', { title: 'Home done task', status: 'done', contexts: ['@home'] }),
+      ],
+      lastDataChangeAt: 1,
+    });
+
+    const { getByRole, queryByText } = renderListView('done', 'Completed');
+
+    expect(queryByText('Work done task')).toBeInTheDocument();
+    expect(queryByText('Home done task')).toBeInTheDocument();
+
+    fireEvent.click(getByRole('button', { name: 'Filters' }));
+    const panel = document.getElementById('list-filters-panel');
+    expect(panel).not.toBeNull();
+    fireEvent.click(within(panel!).getByRole('button', { name: /@work/ }));
+
+    await waitFor(() => {
+      expect(queryByText('Work done task')).toBeInTheDocument();
+      expect(queryByText('Home done task')).not.toBeInTheDocument();
+    });
+  });
+});

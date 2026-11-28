@@ -1,0 +1,1280 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Platform } from 'react-native';
+import Constants from 'expo-constants';
+import { AppData, MergeStats, createSyncOrchestrator, runSharedSyncCycle, SyncRemoteWriteConflict, useTaskStore, webdavGetJson, webdavHeadFile, webdavPutJson, cloudGetJson, cloudHeadJson, cloudPutJson, flushPendingSave, performSyncCycle, withRetry, isRetryableError, isRetryableWebdavReadError, isWebdavInvalidJsonError, normalizeWebdavUrl, normalizeCloudUrl, normalizeRemoteWriteResult, buildFastSyncScope, hasPendingSyncSideEffects, injectExternalCalendars as injectExternalCalendarsForSync, persistExternalCalendars as persistExternalCalendarsForSync, getInMemoryAppDataSnapshot, createAbortableFetch, normalizeCloudProvider as normalizeCoreCloudProvider, isDropboxUnauthorizedError, parseFastSyncState, serializeFastSyncState, summarizeTaskLifecycleCounts, decodeUriSafe, SYNC_FILE_NAME, CLOUD_PROVIDER_DROPBOX, CLOUD_PROVIDER_SELF_HOSTED, type Attachment, type CloudProvider, type FastSyncState, type RemoteJsonWriteResult, type SyncBackendIO, type SyncRunDiagnosticEvent, type SyncRunNotifier, type SyncRunPlatformHooks, type SyncRunStorage } from '@mindwtr/core';
+import { mobileStorage } from './storage-adapter';
+import { logInfo, logSyncError, logWarn, sanitizeLogMessage } from './app-log';
+import { readSyncFile, resolveSyncFileUri, writeSyncFile } from './storage-file';
+import { isSyncPathBookmarksAvailable, resolveSyncPathBookmark } from './sync-path-bookmarks';
+import { getBaseSyncUrl, getCloudBaseUrl, syncCloudAttachments, syncCloudKitAttachments, syncDropboxAttachments, syncFileAttachments, syncWebdavAttachments, cleanupAttachmentTempFiles, hasPendingAttachmentSyncWork } from './attachment-sync';
+import { runMobileAttachmentCleanup } from './sync-attachment-cleanup';
+import { getExternalCalendars, saveExternalCalendars } from './external-calendar';
+import { forceRefreshDropboxAccessToken, getValidDropboxAccessToken, isDropboxConnected } from './dropbox-auth';
+import {
+  DropboxConflictError,
+  DropboxFileNotFoundError,
+  deleteDropboxFile,
+  downloadDropboxAppData,
+  getDropboxAppDataMetadata,
+  uploadDropboxAppData,
+} from './dropbox-sync';
+import * as Network from 'expo-network';
+import { coerceSupportedBackend, formatSyncErrorMessage, isLikelyFilePath, isLikelyOfflineSyncError, isRemoteSyncBackend, normalizeFileSyncPath, resolveBackend, type SyncBackend } from './sync-service-utils';
+import { ensureCloudKitReady, readRemoteCloudKit, writeRemoteCloudKit, isCloudKitAvailable } from './cloudkit-sync';
+import { createWebdavSyncRateLimitController } from './sync-rate-limit';
+import {
+  SYNC_PATH_KEY,
+  SYNC_BACKEND_KEY,
+  WEBDAV_URL_KEY,
+  WEBDAV_USERNAME_KEY,
+  WEBDAV_PASSWORD_KEY,
+  WEBDAV_ALLOW_INSECURE_HTTP_KEY,
+  WEBDAV_ALLOW_WEAK_FINGERPRINT_KEY,
+  CLOUD_URL_KEY,
+  CLOUD_TOKEN_KEY,
+  CLOUD_PROVIDER_KEY,
+  CLOUD_ALLOW_INSECURE_HTTP_KEY,
+  SYNC_PATH_BOOKMARK_KEY,
+  DROPBOX_LAST_REV_KEY,
+} from './sync-constants';
+import { getSecureConfigValue, isSecretConfigKey } from './secure-config';
+import { getMobileCloudRequestOptions, getMobileWebDavRequestOptions } from './webdav-request-options';
+
+const DEFAULT_SYNC_TIMEOUT_MS = 30_000;
+const WEBDAV_RETRY_OPTIONS = { maxAttempts: 5, baseDelayMs: 2000, maxDelayMs: 30_000 };
+const WEBDAV_READ_RETRY_OPTIONS = { ...WEBDAV_RETRY_OPTIONS, shouldRetry: isRetryableWebdavReadError };
+const DROPBOX_RETRY_OPTIONS = { maxAttempts: 3, baseDelayMs: 1000, maxDelayMs: 8000 };
+const SYNC_CONFIG_CACHE_TTL_MS = 30_000;
+const FAST_SYNC_STATE_KEY = '@mindwtr_fast_sync_state_v1';
+const LOCAL_SYNC_STATUS_KEY = '@mindwtr_local_sync_status_v1';
+const syncConfigCache = new Map<string, { value: string | null; readAt: number }>();
+
+type LocalSyncStatus = Pick<AppData['settings'], 'lastSyncAt' | 'lastSyncStatus' | 'lastSyncError' | 'lastSyncStats' | 'lastSyncHistory'>;
+
+const IOS_TEMP_INBOX_PATH_PATTERN = /\/tmp\/[^/]*-Inbox\//i;
+const INVALID_CONFIG_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
+type MobileSyncActivityState = 'idle' | 'syncing';
+type MobileSyncActivityListener = (state: MobileSyncActivityState) => void;
+type MobileSyncSkipReason = 'offline' | 'requeued' | 'unchanged' | 'pendingRemoteWriteBackoff';
+// 'network': the OS reported the device offline. 'request': the device looked
+// online but the app's requests failed (per-app cellular block, VPN/firewall).
+type MobileSyncOfflineCause = 'network' | 'request';
+type MobileSyncResult = { success: boolean; stats?: MergeStats; error?: string; skipped?: MobileSyncSkipReason; offlineCause?: MobileSyncOfflineCause };
+type MobileWebDavSyncConfig = { url: string; username: string; password: string; allowInsecureHttp?: boolean; allowWeakFingerprint?: boolean };
+type MobileCloudSyncConfig = { url: string; token: string; allowInsecureHttp?: boolean };
+const isFossBuild = (() => {
+  const extra = Constants.expoConfig?.extra as { isFossBuild?: unknown } | undefined;
+  return extra?.isFossBuild === true || extra?.isFossBuild === 'true';
+})();
+const DROPBOX_SYNC_ENABLED = !isFossBuild;
+
+const logSyncWarning = (message: string, error?: unknown) => {
+  const extra = error ? { error: sanitizeLogMessage(error instanceof Error ? error.message : String(error)) } : undefined;
+  void logWarn(message, { scope: 'sync', extra });
+};
+
+const logSyncInfo = (message: string, extra?: Record<string, string>) => {
+  void logInfo(message, { scope: 'sync', extra });
+};
+
+const sanitizeConfigValue = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null;
+  if (!value) return null;
+  if (INVALID_CONFIG_CHAR_PATTERN.test(value)) return null;
+  return value;
+};
+
+const resolveCloudProvider = (value: string | null): CloudProvider => (
+  normalizeCoreCloudProvider(value, { allowDropbox: DROPBOX_SYNC_ENABLED })
+);
+
+const getDropboxAppKey = (): string => {
+  const extra = Constants.expoConfig?.extra as { dropboxAppKey?: unknown } | undefined;
+  return typeof extra?.dropboxAppKey === 'string' ? extra.dropboxAppKey.trim() : '';
+};
+
+const externalCalendarProvider = {
+  load: () => getExternalCalendars(),
+  save: (calendars: AppData['settings']['externalCalendars'] | undefined) =>
+    saveExternalCalendars(calendars ?? []),
+  onWarn: (message: string, error?: unknown) => logSyncWarning(message, error),
+};
+
+const injectExternalCalendars = async (data: AppData): Promise<AppData> =>
+  injectExternalCalendarsForSync(data, externalCalendarProvider);
+
+const persistExternalCalendars = async (data: AppData): Promise<void> =>
+  persistExternalCalendarsForSync(data, externalCalendarProvider);
+
+const readFastSyncState = async (scope: string): Promise<FastSyncState | null> => {
+  try {
+    const raw = await AsyncStorage.getItem(FAST_SYNC_STATE_KEY);
+    return parseFastSyncState(raw, scope);
+  } catch {
+    return null;
+  }
+};
+
+const writeFastSyncState = async (state: FastSyncState): Promise<void> => {
+  try {
+    await AsyncStorage.setItem(FAST_SYNC_STATE_KEY, serializeFastSyncState(state));
+  } catch (error) {
+    logSyncWarning('Failed to cache sync fast-check state', error);
+  }
+};
+
+const sanitizeLocalSyncStatus = (value: Partial<LocalSyncStatus>): Partial<LocalSyncStatus> => {
+  const next: Partial<LocalSyncStatus> = {};
+  if (typeof value.lastSyncAt === 'string') next.lastSyncAt = value.lastSyncAt;
+  if (
+    value.lastSyncStatus === 'idle'
+    || value.lastSyncStatus === 'syncing'
+    || value.lastSyncStatus === 'success'
+    || value.lastSyncStatus === 'error'
+    || value.lastSyncStatus === 'conflict'
+  ) {
+    next.lastSyncStatus = value.lastSyncStatus;
+  }
+  if (typeof value.lastSyncError === 'string') next.lastSyncError = value.lastSyncError;
+  if (value.lastSyncStats && typeof value.lastSyncStats === 'object') next.lastSyncStats = value.lastSyncStats;
+  if (Array.isArray(value.lastSyncHistory)) next.lastSyncHistory = value.lastSyncHistory;
+  return next;
+};
+
+const readLocalSyncStatus = async (): Promise<Partial<LocalSyncStatus> | null> => {
+  try {
+    const raw = await AsyncStorage.getItem(LOCAL_SYNC_STATUS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LocalSyncStatus>;
+    const status = sanitizeLocalSyncStatus(parsed);
+    return Object.keys(status).length > 0 ? status : null;
+  } catch {
+    return null;
+  }
+};
+
+const writeLocalSyncStatus = async (updates: Partial<LocalSyncStatus>): Promise<void> => {
+  try {
+    const next = sanitizeLocalSyncStatus({
+      ...(await readLocalSyncStatus() ?? {}),
+      ...updates,
+    });
+    await AsyncStorage.setItem(LOCAL_SYNC_STATUS_KEY, JSON.stringify(next));
+  } catch (error) {
+    logSyncWarning('Failed to cache local sync status', error);
+  }
+};
+
+const applyLocalSyncStatus = async (updates: Partial<LocalSyncStatus>): Promise<void> => {
+  await writeLocalSyncStatus(updates);
+  useTaskStore.setState((state) => ({
+    settings: {
+      ...(state.settings ?? {}),
+      ...updates,
+    },
+  }));
+};
+
+const mergeLocalSyncStatus = async (data: AppData): Promise<AppData> => {
+  const status = await readLocalSyncStatus();
+  if (!status) return data;
+  return {
+    ...data,
+    settings: {
+      ...(data.settings ?? {}),
+      ...status,
+    },
+  };
+};
+
+let mobileSyncActivityState: MobileSyncActivityState = 'idle';
+const mobileSyncActivityListeners = new Set<MobileSyncActivityListener>();
+const webdavSyncRateLimitController = createWebdavSyncRateLimitController();
+let activeMobileSyncAbortController: AbortController | null = null;
+let activeMobileSyncAbortReason: 'lifecycle' | null = null;
+
+const setMobileSyncActivityState = (next: MobileSyncActivityState) => {
+  if (mobileSyncActivityState === next) return;
+  mobileSyncActivityState = next;
+  mobileSyncActivityListeners.forEach((listener) => {
+    try {
+      listener(next);
+    } catch (error) {
+      logSyncWarning('Failed to notify sync activity listener', error);
+    }
+  });
+};
+
+export const getMobileSyncActivityState = (): MobileSyncActivityState => mobileSyncActivityState;
+
+export const subscribeMobileSyncActivityState = (listener: MobileSyncActivityListener): (() => void) => {
+  mobileSyncActivityListeners.add(listener);
+  listener(mobileSyncActivityState);
+  return () => {
+    mobileSyncActivityListeners.delete(listener);
+  };
+};
+
+const readStoredConfigValue = async (key: string): Promise<string | null> => {
+  return isSecretConfigKey(key) ? getSecureConfigValue(key) : AsyncStorage.getItem(key);
+};
+
+const readConfigValue = async (key: string, useCache = true): Promise<string | null> => {
+  if (!useCache) {
+    return sanitizeConfigValue(await readStoredConfigValue(key));
+  }
+  const now = Date.now();
+  const cached = syncConfigCache.get(key);
+  if (cached && now - cached.readAt <= SYNC_CONFIG_CACHE_TTL_MS) {
+    return cached.value;
+  }
+  const value = sanitizeConfigValue(await readStoredConfigValue(key));
+  syncConfigCache.set(key, { value, readAt: now });
+  return value;
+};
+
+export const clearMobileSyncConfigCache = (): void => {
+  syncConfigCache.clear();
+};
+
+const getCachedConfigValue = async (key: string): Promise<string | null> => {
+  return readConfigValue(key, true);
+};
+
+const getPathLeaf = (path: string): string => {
+  const stripped = path.split('?')[0]?.split('#')[0]?.replace(/\/+$/, '') ?? '';
+  const lastSlash = Math.max(stripped.lastIndexOf('/'), stripped.lastIndexOf('\\'));
+  return lastSlash >= 0 ? stripped.slice(lastSlash + 1) : stripped;
+};
+
+const SYNC_BOOKMARK_EXPIRED_MESSAGE =
+  'Sync location access expired. Please re-select the sync folder or file in Settings -> Data & Sync.';
+
+const resolveBookmarkedFileSyncPath = async (
+  syncPath: string | null
+): Promise<{ path: string | null; bookmark: string | null }> => {
+  if (Platform.OS !== 'ios') return { path: syncPath, bookmark: null };
+
+  const bookmark = (await getCachedConfigValue(SYNC_PATH_BOOKMARK_KEY))?.trim() ?? null;
+  if (!bookmark) return { path: syncPath, bookmark: null };
+
+  const resolved = await resolveSyncPathBookmark(bookmark);
+  if (!resolved?.uri) {
+    if (isSyncPathBookmarksAvailable()) {
+      throw new Error(SYNC_BOOKMARK_EXPIRED_MESSAGE);
+    }
+    return { path: syncPath, bookmark };
+  }
+
+  let activeBookmark = bookmark;
+  if (resolved.refreshedBookmark && resolved.refreshedBookmark !== bookmark) {
+    await AsyncStorage.setItem(SYNC_PATH_BOOKMARK_KEY, resolved.refreshedBookmark);
+    syncConfigCache.set(SYNC_PATH_BOOKMARK_KEY, { value: resolved.refreshedBookmark, readAt: Date.now() });
+    activeBookmark = resolved.refreshedBookmark;
+    logSyncInfo('Refreshed stale iOS sync-path bookmark');
+  }
+
+  const bookmarkUri = resolved.uri;
+  let resolvedPath = bookmarkUri;
+  if (syncPath && isLikelyFilePath(syncPath) && !isLikelyFilePath(bookmarkUri)) {
+    const leafName = getPathLeaf(syncPath) || SYNC_FILE_NAME;
+    resolvedPath = `${bookmarkUri.replace(/\/+$/, '')}/${leafName}`;
+  }
+
+  if (!syncPath || resolvedPath !== syncPath) {
+    await AsyncStorage.setItem(SYNC_PATH_KEY, resolvedPath);
+    syncConfigCache.set(SYNC_PATH_KEY, { value: resolvedPath, readAt: Date.now() });
+    logSyncInfo('Resolved iOS sync-folder bookmark', {
+      bookmarkPath: bookmarkUri,
+      filePath: resolvedPath,
+    });
+  }
+
+  return { path: resolvedPath, bookmark: activeBookmark };
+};
+
+const getSupportedBackend = (rawBackend: string | null): SyncBackend =>
+  coerceSupportedBackend(resolveBackend(rawBackend), isCloudKitAvailable());
+
+export async function getMobileSyncConfigurationStatus(): Promise<{ backend: SyncBackend; configured: boolean }> {
+  const rawBackend = (await readConfigValue(SYNC_BACKEND_KEY, false))?.trim() ?? null;
+  const backend: SyncBackend = getSupportedBackend(rawBackend);
+
+  if (backend === 'off') {
+    return { backend, configured: false };
+  }
+  if (backend === 'file') {
+    const syncPath = (await readConfigValue(SYNC_PATH_KEY, false))?.trim();
+    return { backend, configured: Boolean(syncPath) };
+  }
+  if (backend === 'webdav') {
+    const webdavUrl = (await readConfigValue(WEBDAV_URL_KEY, false))?.trim();
+    return { backend, configured: Boolean(webdavUrl) };
+  }
+  if (backend === 'cloudkit') {
+    // CloudKit is always "configured" if the module is available — no user credentials needed.
+    return { backend, configured: isCloudKitAvailable() };
+  }
+
+  const cloudProvider = resolveCloudProvider((await readConfigValue(CLOUD_PROVIDER_KEY, false))?.trim() ?? null);
+  if (cloudProvider === CLOUD_PROVIDER_DROPBOX) {
+    const dropboxConnected = await isDropboxConnected().catch(() => false);
+    return {
+      backend,
+      configured: DROPBOX_SYNC_ENABLED && getDropboxAppKey().length > 0 && dropboxConnected,
+    };
+  }
+
+  const cloudUrl = (await readConfigValue(CLOUD_URL_KEY, false))?.trim();
+  const cloudToken = (await readConfigValue(CLOUD_TOKEN_KEY, false))?.trim();
+  return {
+    backend,
+    configured: Boolean(cloudUrl && cloudToken),
+  };
+}
+
+const getAttachmentsArray = (attachments: Attachment[] | undefined): Attachment[] => (
+  Array.isArray(attachments) ? attachments : []
+);
+
+const getSyncDiagnosticAttachmentCount = (data: AppData): number => {
+  const taskAttachments = data.tasks.reduce(
+    (count, task) => count + getAttachmentsArray(task.attachments).length,
+    0
+  );
+  const projectAttachments = data.projects.reduce(
+    (count, project) => count + getAttachmentsArray(project.attachments).length,
+    0
+  );
+  return taskAttachments + projectAttachments;
+};
+
+const buildSyncDataDiagnostics = (data: AppData | null | undefined): Record<string, string> => {
+  if (!data) return { hasData: 'false' };
+  const contexts = new Set<string>();
+  const tags = new Set<string>();
+  for (const task of data.tasks) {
+    for (const context of task.contexts) contexts.add(context);
+    for (const tag of task.tags) tags.add(tag);
+  }
+  // The stored task count reads far higher than what the app shows once sync
+  // tombstones accumulate; log the content-free composition so shared logs can
+  // attribute counts and growth without another instrumentation round (#766).
+  const lifecycle = summarizeTaskLifecycleCounts(data.tasks);
+  return {
+    hasData: 'true',
+    tasks: String(data.tasks.length),
+    liveTasks: String(lifecycle.live),
+    trashedTasks: String(lifecycle.trashed),
+    tombstoneTasks: String(lifecycle.tombstones),
+    tasksCreatedLast7d: String(lifecycle.createdLast7d),
+    projects: String(data.projects.length),
+    areas: String(data.areas.length),
+    contexts: String(contexts.size),
+    tags: String(tags.size),
+    checklistItems: String(data.tasks.reduce(
+      (count, task) => count + (Array.isArray(task.checklist) ? task.checklist.length : 0),
+      0
+    )),
+    attachments: String(getSyncDiagnosticAttachmentCount(data)),
+  };
+};
+
+const getSyncDiagnosticElapsedMs = (startedAt: number): string => (
+  String(Math.max(0, Date.now() - startedAt))
+);
+
+const logSyncDiagnostic = (
+  message: string,
+  startedAt: number,
+  extra?: Record<string, string>
+) => {
+  logSyncInfo(message, {
+    elapsedMs: getSyncDiagnosticElapsedMs(startedAt),
+    ...(extra ?? {}),
+  });
+};
+
+const buildOfflineSkipResult = (offlineCause: MobileSyncOfflineCause): MobileSyncResult => ({
+  success: true,
+  skipped: 'offline',
+  offlineCause,
+});
+
+type MobileNetworkStatus = {
+  isConnected: boolean | null;
+  isInternetReachable: boolean | null;
+  isAirplaneModeEnabled: boolean;
+};
+
+const getMobileNetworkStatus = (state: {
+  isConnected?: boolean | null;
+  isInternetReachable?: boolean | null;
+  isAirplaneModeEnabled?: unknown;
+}): MobileNetworkStatus => ({
+  isConnected: typeof state.isConnected === 'boolean' ? state.isConnected : null,
+  isInternetReachable: typeof state.isInternetReachable === 'boolean' ? state.isInternetReachable : null,
+  isAirplaneModeEnabled: typeof state.isAirplaneModeEnabled === 'boolean' ? state.isAirplaneModeEnabled : false,
+});
+
+const isDefinitelyOfflineNetworkStatus = (status: MobileNetworkStatus): boolean => (
+  status.isAirplaneModeEnabled
+  || status.isConnected === false
+  || (status.isConnected !== true && status.isInternetReachable === false)
+);
+
+const formatNetworkStatusForLog = (status: MobileNetworkStatus): Record<string, string> => ({
+  isConnected: status.isConnected === null ? 'unknown' : String(status.isConnected),
+  isInternetReachable: status.isInternetReachable === null ? 'unknown' : String(status.isInternetReachable),
+  isAirplaneModeEnabled: String(status.isAirplaneModeEnabled),
+});
+
+const shouldSkipSyncForOfflineState = async (
+  backend: SyncBackend,
+  onOffline?: (status: MobileNetworkStatus) => void
+): Promise<boolean> => {
+  if (!isRemoteSyncBackend(backend)) return false;
+  try {
+    const state = await Network.getNetworkStateAsync();
+    const status = getMobileNetworkStatus(state);
+
+    if (isDefinitelyOfflineNetworkStatus(status)) {
+      onOffline?.(status);
+      logSyncInfo('Sync skipped: offline/airplane mode', {
+        backend,
+        ...formatNetworkStatusForLog(status),
+      });
+      return true;
+    }
+  } catch (error) {
+    logSyncWarning('Failed to read network state before sync', error);
+  }
+  return false;
+};
+
+type MobileSyncRequest = { syncPathOverride?: string; manual?: boolean };
+
+type MobileRequestFollowUp = (nextArg?: MobileSyncRequest) => void;
+
+// One sync cycle. The shared phase sequencing and cycle state live in the core
+// machine (runSharedSyncCycle, ADR 0014); this class carries mobile transport
+// state (backend configs, abort controller, WebDAV rate limiting, Dropbox
+// tokens/revs) and implements the platform ports. Methods copy field values
+// into single-assignment locals (e.g. webdavConfig) where callbacks need
+// TypeScript's narrowing to hold across awaits.
+class MobileSyncRun {
+  private readonly backend: SyncBackend;
+  private readonly syncPathOverride: string | undefined;
+  private readonly manual: boolean;
+  private readonly requestFollowUp: MobileRequestFollowUp;
+
+  private lastStep = 'init';
+  private readonly syncDiagnosticStartedAt = Date.now();
+  private syncDiagnosticPhaseStartedAt = this.syncDiagnosticStartedAt;
+  private attachmentPrepareStartedAt = this.syncDiagnosticStartedAt;
+  private attachmentSyncStartedAt = this.syncDiagnosticStartedAt;
+  private mergeCycleStartedAt = this.syncDiagnosticStartedAt;
+  private visibleActivityStarted = false;
+  private syncUrl: string | undefined;
+  private networkWentOffline = false;
+  private offlineDetectionCause: string | null = null;
+  private lastOfflineNetworkStatus: MobileNetworkStatus | null = null;
+  private networkSubscription: { remove?: () => void } | null = null;
+  private readonly requestAbortController = new AbortController();
+  private readonly fetchWithAbort = createAbortableFetch(fetch, { baseSignal: this.requestAbortController.signal });
+
+  private webdavConfig: MobileWebDavSyncConfig | null = null;
+  private cloudConfig: MobileCloudSyncConfig | null = null;
+  private cloudProvider: CloudProvider = CLOUD_PROVIDER_SELF_HOSTED;
+  private dropboxClientId = '';
+  private dropboxLastRev: string | null = null;
+  private fileSyncPath: string | null = null;
+  private fileSyncBookmark: string | null = null;
+
+  constructor(backend: SyncBackend, request: MobileSyncRequest | undefined, requestFollowUp: MobileRequestFollowUp) {
+    this.backend = backend;
+    this.syncPathOverride = request?.syncPathOverride;
+    this.manual = request?.manual === true;
+    this.requestFollowUp = requestFollowUp;
+    activeMobileSyncAbortController = this.requestAbortController;
+    activeMobileSyncAbortReason = null;
+  }
+
+  async run(): Promise<MobileSyncResult> {
+    const backend = this.backend;
+    logSyncInfo('Sync start', { backend });
+    logSyncInfo('Sync diagnostic start', { backend });
+    try {
+      this.subscribeNetworkListener();
+      return await runSharedSyncCycle({
+        options: { manual: this.manual },
+        storage: this.createStorage(),
+        notifier: this.createNotifier(),
+        store: {
+          getLastDataChangeAt: () => useTaskStore.getState().lastDataChangeAt,
+          getInMemorySnapshot: () => getInMemoryAppDataSnapshot(),
+          flushPendingSave: () => flushPendingSave(),
+          setUiError: (message) => useTaskStore.getState().setError(message),
+          getSettings: () => useTaskStore.getState().settings,
+        },
+        hooks: this.createHooks(),
+        policy: {
+          preSyncAttachmentsBeforeFastCheck: true,
+          enableReadCheckSkip: true,
+          postMergeAttachmentErrorPolicy: 'fail',
+          attachmentPhasesEnabled: true,
+        },
+        performSyncCycle: (io) => performSyncCycle(io),
+      });
+    } finally {
+      this.releaseResources();
+    }
+  }
+
+  private queueFollowUp(): void {
+    this.requestFollowUp({ syncPathOverride: this.syncPathOverride, manual: this.manual });
+  }
+
+  private logPhaseDiagnostic(phase: string, extra?: Record<string, string>): void {
+    logSyncDiagnostic('Sync diagnostic phase', this.syncDiagnosticPhaseStartedAt, {
+      backend: this.backend,
+      phase,
+      step: this.lastStep,
+      ...(extra ?? {}),
+    });
+    this.syncDiagnosticPhaseStartedAt = Date.now();
+  }
+
+  private startVisibleSyncActivity(): void {
+    if (this.visibleActivityStarted) return;
+    this.visibleActivityStarted = true;
+    setMobileSyncActivityState('syncing');
+  }
+
+  private ensureWebdavSyncNotRateLimited(): void {
+    webdavSyncRateLimitController.assertReady(this.backend);
+  }
+
+  private handleWebdavRateLimit(error: unknown): void {
+    if (!webdavSyncRateLimitController.noteError(this.backend, error)) return;
+    logSyncWarning('WebDAV rate limited; pausing remote sync', error);
+  }
+
+  private markNetworkOffline(cause: string, status?: MobileNetworkStatus): void {
+    this.networkWentOffline = true;
+    this.offlineDetectionCause = cause;
+    this.lastOfflineNetworkStatus = status ?? this.lastOfflineNetworkStatus;
+  }
+
+  private ensureNetworkStillAvailable = async (): Promise<void> => {
+    if (!isRemoteSyncBackend(this.backend)) return;
+    if (this.networkWentOffline) {
+      this.requestAbortController.abort();
+      throw new Error('Sync paused: offline state detected');
+    }
+    if (await shouldSkipSyncForOfflineState(this.backend, (status) => this.markNetworkOffline('network-check', status))) {
+      this.requestAbortController.abort();
+      throw new Error('Sync paused: offline state detected');
+    }
+  };
+
+  private subscribeNetworkListener(): void {
+    if (!isRemoteSyncBackend(this.backend)) return;
+    try {
+      this.networkSubscription = Network.addNetworkStateListener((state) => {
+        const status = getMobileNetworkStatus(state);
+        if (isDefinitelyOfflineNetworkStatus(status)) {
+          this.markNetworkOffline('network-listener', status);
+          this.requestAbortController.abort();
+        }
+      });
+    } catch (error) {
+      logSyncWarning('Failed to subscribe to network state during sync', error);
+    }
+  }
+
+  /** Resolve and normalize the file-sync path. Returns false when no path is configured. */
+  private async resolveFileBackendConfig(): Promise<boolean> {
+    const configuredSyncPath = (await getCachedConfigValue(SYNC_PATH_KEY))?.trim() ?? null;
+    let fileSyncPath = this.syncPathOverride || configuredSyncPath;
+    const bookmarkResolution = await resolveBookmarkedFileSyncPath(fileSyncPath);
+    fileSyncPath = bookmarkResolution.path;
+    this.fileSyncBookmark = bookmarkResolution.bookmark;
+    if (!fileSyncPath) {
+      return false;
+    }
+    const normalizedPath = normalizeFileSyncPath(fileSyncPath, Platform.OS);
+    if (normalizedPath && normalizedPath !== fileSyncPath) {
+      fileSyncPath = normalizedPath;
+      await AsyncStorage.setItem(SYNC_PATH_KEY, normalizedPath);
+      syncConfigCache.set(SYNC_PATH_KEY, { value: normalizedPath, readAt: Date.now() });
+      logSyncInfo('Normalized file sync path to iOS file URI');
+    }
+    if (fileSyncPath.startsWith('file://') && IOS_TEMP_INBOX_PATH_PATTERN.test(decodeUriSafe(fileSyncPath))) {
+      throw new Error('Selected iOS sync file is in a temporary Inbox location and is read-only. Re-select a folder in Settings -> Sync.');
+    }
+    if (fileSyncPath.startsWith('content://')) {
+      try {
+        const resolvedPath = await resolveSyncFileUri(fileSyncPath, { createIfMissing: true });
+        if (resolvedPath && resolvedPath !== fileSyncPath) {
+          await AsyncStorage.setItem(SYNC_PATH_KEY, resolvedPath);
+          syncConfigCache.set(SYNC_PATH_KEY, { value: resolvedPath, readAt: Date.now() });
+          logSyncInfo('Normalized SAF sync path');
+          fileSyncPath = resolvedPath;
+        }
+      } catch (error) {
+        logSyncWarning('Failed to normalize SAF sync path', error);
+      }
+    } else if (!isLikelyFilePath(fileSyncPath)) {
+      const trimmed = fileSyncPath.replace(/\/+$/, '');
+      fileSyncPath = `${trimmed}/${SYNC_FILE_NAME}`;
+    }
+    this.fileSyncPath = fileSyncPath;
+    return true;
+  }
+
+  private async resolveWebdavBackendConfig(): Promise<void> {
+    const url = (await getCachedConfigValue(WEBDAV_URL_KEY))?.trim() ?? null;
+    if (!url) throw new Error('WebDAV URL not configured');
+    this.syncUrl = normalizeWebdavUrl(url);
+    const username = (await getCachedConfigValue(WEBDAV_USERNAME_KEY)) ?? '';
+    const password = (await getCachedConfigValue(WEBDAV_PASSWORD_KEY)) ?? '';
+    const allowInsecureHttp = (await getCachedConfigValue(WEBDAV_ALLOW_INSECURE_HTTP_KEY)) === 'true';
+    const allowWeakFingerprint = (await getCachedConfigValue(WEBDAV_ALLOW_WEAK_FINGERPRINT_KEY)) !== 'false';
+    this.webdavConfig = { url: this.syncUrl, username, password, allowInsecureHttp, allowWeakFingerprint };
+  }
+
+  private async resolveCloudBackendConfig(): Promise<void> {
+    const storedCloudProvider = (await getCachedConfigValue(CLOUD_PROVIDER_KEY))?.trim() ?? null;
+    this.cloudProvider = resolveCloudProvider(storedCloudProvider);
+    if (!DROPBOX_SYNC_ENABLED && storedCloudProvider === CLOUD_PROVIDER_DROPBOX) {
+      throw new Error('Dropbox sync is unavailable in this build. Choose Self-hosted Cloud or install the Dropbox-enabled build.');
+    }
+    if (this.cloudProvider === CLOUD_PROVIDER_DROPBOX) {
+      this.dropboxClientId = getDropboxAppKey();
+      if (!this.dropboxClientId) {
+        throw new Error('Dropbox app key is not configured');
+      }
+      this.dropboxLastRev = (await getCachedConfigValue(DROPBOX_LAST_REV_KEY))?.trim() ?? null;
+      this.syncUrl = 'dropbox://Apps/Mindwtr/data.json';
+    } else {
+      const url = (await getCachedConfigValue(CLOUD_URL_KEY))?.trim() ?? null;
+      if (!url) throw new Error('Self-hosted URL not configured');
+      this.syncUrl = normalizeCloudUrl(url);
+      const token = (await getCachedConfigValue(CLOUD_TOKEN_KEY))?.trim() ?? '';
+      const allowInsecureHttp = (await getCachedConfigValue(CLOUD_ALLOW_INSECURE_HTTP_KEY)) === 'true';
+      this.cloudConfig = { url: this.syncUrl, token, allowInsecureHttp };
+    }
+  }
+
+  // Transient failures here must retry before the offline heuristic sees them: the first
+  // request after app resume can die on a stale socket, and Dropbox resets connections
+  // under multi-device write contention — both look like "offline" to the error patterns.
+  private async runDropboxOperation<T>(operation: (accessToken: string) => Promise<T>): Promise<T> {
+    return withRetry(async () => {
+      let accessToken = await getValidDropboxAccessToken(this.dropboxClientId, this.fetchWithAbort);
+      try {
+        return await operation(accessToken);
+      } catch (error) {
+        if (!isDropboxUnauthorizedError(error)) throw error;
+        accessToken = await forceRefreshDropboxAccessToken(this.dropboxClientId, this.fetchWithAbort);
+        return operation(accessToken);
+      }
+    }, {
+      ...DROPBOX_RETRY_OPTIONS,
+      shouldRetry: (error) => !this.networkWentOffline
+        && !this.requestAbortController.signal.aborted
+        && isRetryableError(error),
+      onRetry: (error, attempt) => logSyncWarning(`Dropbox request failed (attempt ${attempt}); retrying`, error),
+    });
+  }
+
+  private async persistDropboxRev(rev: string | null): Promise<void> {
+    this.dropboxLastRev = rev;
+    if (rev) {
+      await AsyncStorage.setItem(DROPBOX_LAST_REV_KEY, rev);
+      syncConfigCache.set(DROPBOX_LAST_REV_KEY, { value: rev, readAt: Date.now() });
+    } else {
+      await AsyncStorage.removeItem(DROPBOX_LAST_REV_KEY);
+      syncConfigCache.set(DROPBOX_LAST_REV_KEY, { value: null, readAt: Date.now() });
+    }
+  }
+
+  private createStorage(): SyncRunStorage {
+    return {
+      readPersistedLocal: async () => mergeLocalSyncStatus(await mobileStorage.getData()),
+      persistLocal: (data) => mobileStorage.saveData(data),
+      persistSyncStatus: (updates) => applyLocalSyncStatus(updates),
+      readFastSyncState: (scope) => readFastSyncState(scope),
+      writeFastSyncState: (state) => writeFastSyncState(state),
+      injectExternalCalendars: (data) => injectExternalCalendars(data),
+      persistExternalCalendars: (data) => persistExternalCalendars(data),
+    };
+  }
+
+  private createNotifier(): SyncRunNotifier {
+    // Elapsed time since the previous step start; a shared log then shows
+    // which step a slow cycle actually spent its time in (#766).
+    let lastStepStartedAtMs = 0;
+    return {
+      setStep: (step) => {
+        this.lastStep = step;
+        const nowMs = Date.now();
+        const sinceLastStepMs = lastStepStartedAtMs > 0 ? nowMs - lastStepStartedAtMs : 0;
+        lastStepStartedAtMs = nowMs;
+        logSyncInfo('Sync step', { step, sinceLastStepMs: String(sinceLastStepMs) });
+      },
+      logInfo: (message, extra) => logSyncInfo(message, extra),
+      logWarning: (message, error) => logSyncWarning(message, error),
+      logWarningExtra: (message, extra) => {
+        void logWarn(message, { scope: 'sync', extra });
+      },
+      sanitizeLogMessage: (message) => sanitizeLogMessage(message),
+      logSyncError: (error, context) => logSyncError(error, {
+        backend: context.backend,
+        step: context.step,
+        url: context.url,
+      }),
+      logMergeSummary: (mergeLog) => {
+        void logInfo(
+          mergeLog.message,
+          {
+            scope: 'sync',
+            extra: mergeLog.extra,
+            // Resolved conflicts must stay auditable in mindwtr.log even when
+            // diagnostics logging is off; the extra carries ids and field names
+            // only, never task content (#854).
+            force: mergeLog.summary.conflicts > 0,
+          }
+        );
+      },
+      onDiagnostic: (event) => this.handleDiagnosticEvent(event),
+    };
+  }
+
+  private handleDiagnosticEvent(event: SyncRunDiagnosticEvent): void {
+    const backend = this.backend;
+    if (event.event === 'flush') {
+      this.logPhaseDiagnostic('flush');
+      return;
+    }
+    if (event.event === 'attachments-prepare-complete') {
+      const mutated = event.extra?.mutated ?? 'false';
+      logSyncInfo('Attachment pre-sync complete', { backend, mutated });
+      logSyncDiagnostic('Sync diagnostic attachment prepare complete', this.attachmentPrepareStartedAt, {
+        backend,
+        mutated,
+        ...buildSyncDataDiagnostics(event.data),
+      });
+      return;
+    }
+    if (event.event === 'merge-complete') {
+      logSyncDiagnostic('Sync diagnostic merge cycle complete', this.mergeCycleStartedAt, {
+        backend,
+        status: event.extra?.status ?? 'success',
+        ...buildSyncDataDiagnostics(event.data),
+      });
+      return;
+    }
+    if (event.event === 'merge-skipped') {
+      logSyncDiagnostic('Sync diagnostic skipped', this.mergeCycleStartedAt, {
+        backend,
+        step: this.lastStep,
+        success: 'true',
+        skipped: 'pendingRemoteWriteBackoff',
+        retryInMs: event.extra?.retryInMs ?? '',
+        ...buildSyncDataDiagnostics(event.data),
+      });
+      return;
+    }
+    if (event.event === 'attachment-sync-applied') {
+      logSyncDiagnostic('Sync diagnostic attachment sync complete', this.attachmentSyncStartedAt, {
+        backend,
+        mutated: event.extra?.mutated ?? 'false',
+        ...buildSyncDataDiagnostics(event.data),
+      });
+      return;
+    }
+    if (event.event === 'requeued') {
+      const wroteLocal = event.extra?.wroteLocal ?? 'false';
+      const step = event.extra?.step ?? this.lastStep;
+      logSyncInfo('Sync requeued after local data changed', { backend, step, wroteLocal });
+      logSyncDiagnostic('Sync diagnostic requeued', this.syncDiagnosticStartedAt, {
+        backend,
+        step,
+        success: 'true',
+        wroteLocal,
+      });
+    }
+  }
+
+  private createHooks(): SyncRunPlatformHooks {
+    return {
+      setupCycle: async ({ setStep }) => {
+        const backend = this.backend;
+        if (backend === 'file' && !(await this.resolveFileBackendConfig())) {
+          return { kind: 'disabled' };
+        }
+        if (backend === 'webdav') {
+          await this.resolveWebdavBackendConfig();
+        }
+        if (backend === 'cloud') {
+          await this.resolveCloudBackendConfig();
+        }
+        // CloudKit setup — ensure zone and subscription exist before sync cycle.
+        if (backend === 'cloudkit') {
+          if (!isCloudKitAvailable()) {
+            throw new Error('CloudKit is not available on this platform');
+          }
+          setStep('cloudkit_setup');
+          await ensureCloudKitReady({ signal: this.requestAbortController.signal });
+        }
+        return {
+          kind: 'ready',
+          backend,
+          cloudProvider: this.cloudProvider,
+          io: this.createBackendIO(),
+          fastSyncScope: buildFastSyncScope({
+            backend,
+            webdavConfig: this.webdavConfig,
+            cloudProvider: this.cloudProvider,
+            cloudConfig: this.cloudConfig,
+            dropboxClientId: this.dropboxClientId,
+          }),
+        };
+      },
+      requestFollowUp: () => this.queueFollowUp(),
+      ensureNetworkStillAvailable: this.ensureNetworkStillAvailable,
+      onStaleSnapshot: ({ localSnapshotChangeAt, currentChangeAt, step }) => {
+        logSyncInfo('Sync detected local data changes during cycle; queued follow-up', {
+          backend: this.backend,
+          step,
+          snapshotChangeAt: String(localSnapshotChangeAt),
+          currentChangeAt: String(currentChangeAt),
+        });
+      },
+      shouldRunAttachmentPhase: async (data, phase) => {
+        const backend = this.backend;
+        if (phase === 'prepare') {
+          const prepareCheckStartedAt = Date.now();
+          const hasAttachmentWork = await hasPendingAttachmentSyncWork(data);
+          if (hasPendingSyncSideEffects(data) || hasAttachmentWork) {
+            this.startVisibleSyncActivity();
+          }
+          if (!hasAttachmentWork) {
+            logSyncInfo('Attachment pre-sync skipped', { backend, reason: 'no-pending-work' });
+            logSyncDiagnostic('Sync diagnostic attachment prepare skipped', prepareCheckStartedAt, {
+              backend,
+              ...buildSyncDataDiagnostics(data),
+            });
+            return false;
+          }
+          this.attachmentPrepareStartedAt = Date.now();
+          return true;
+        }
+        const hasAttachmentWork = await hasPendingAttachmentSyncWork(data);
+        if (!hasAttachmentWork) {
+          logSyncInfo('Attachment sync skipped', { backend, reason: 'no-pending-work' });
+          return false;
+        }
+        this.attachmentSyncStartedAt = Date.now();
+        return true;
+      },
+      onMergePhaseStart: () => {
+        this.startVisibleSyncActivity();
+        this.mergeCycleStartedAt = Date.now();
+      },
+      isCycleAborted: () => this.requestAbortController.signal.aborted,
+      cleanupAttachmentTempFiles: () => cleanupAttachmentTempFiles(),
+      runAttachmentCleanup: async (data, context) => {
+        context.setStep('attachments_cleanup');
+        context.ensureLocalSnapshotFresh();
+        await context.ensureNetworkStillAvailable();
+        const cleanupResult = await runMobileAttachmentCleanup({
+          appData: data,
+          backend: this.backend,
+          webdavConfig: this.webdavConfig,
+          cloudConfig: this.cloudConfig,
+          cloudProvider: this.cloudProvider,
+          fileSyncPath: this.fileSyncPath,
+          fetcher: this.fetchWithAbort,
+          ensureLocalSnapshotFresh: () => context.ensureLocalSnapshotFresh(),
+          deleteDropboxAttachment: (cloudKey) =>
+            this.runDropboxOperation((accessToken) => deleteDropboxFile(accessToken, cloudKey, this.fetchWithAbort)),
+          isRemoteMissingError: (error) => error instanceof DropboxFileNotFoundError,
+          logSyncInfo,
+          logSyncWarning,
+        });
+        context.ensureLocalSnapshotFresh();
+        return {
+          data: cleanupResult.appData,
+          invalidateFastSyncState: cleanupResult.shouldInvalidateFastSyncState,
+        };
+      },
+      formatErrorMessage: (error, backend) => formatSyncErrorMessage(error, backend),
+      handleRunErrorBeforeRequeue: async (_error, context) => {
+        if (this.requestAbortController.signal.aborted && activeMobileSyncAbortReason === 'lifecycle') {
+          logSyncInfo('Sync aborted by app lifecycle transition', { backend: this.backend, step: context.step });
+          logSyncDiagnostic('Sync diagnostic lifecycle abort', this.syncDiagnosticStartedAt, {
+            backend: this.backend,
+            step: context.step,
+            success: 'true',
+            aborted: 'lifecycle',
+          });
+          this.queueFollowUp();
+          return { success: true };
+        }
+        return null;
+      },
+      handleRunErrorAfterRequeue: async (error, context) => {
+        const backend = this.backend;
+        const likelyOfflineRequestError = isLikelyOfflineSyncError(error);
+        if (!isRemoteSyncBackend(backend) || (!this.networkWentOffline && !likelyOfflineRequestError)) {
+          return null;
+        }
+        if (!this.offlineDetectionCause && likelyOfflineRequestError) {
+          this.offlineDetectionCause = 'request-error';
+        }
+        await context.persistPreSyncedData();
+        if (context.getWroteLocal()) {
+          try {
+            await useTaskStore.getState().fetchData({ silent: true });
+          } catch (fetchError) {
+            logSyncWarning('[Mobile] Failed to refresh store after offline sync skip', fetchError);
+          }
+        }
+        logSyncInfo('Sync skipped after offline detection', {
+          backend,
+          step: context.step,
+          reason: this.offlineDetectionCause ?? 'unknown',
+          error: formatSyncErrorMessage(error, backend),
+          ...(this.lastOfflineNetworkStatus ? formatNetworkStatusForLog(this.lastOfflineNetworkStatus) : {}),
+        });
+        logSyncDiagnostic('Sync diagnostic offline skip', this.syncDiagnosticStartedAt, {
+          backend,
+          step: context.step,
+          success: 'true',
+          skipped: 'offline',
+          reason: this.offlineDetectionCause ?? 'unknown',
+          error: formatSyncErrorMessage(error, backend),
+        });
+        return buildOfflineSkipResult(this.networkWentOffline ? 'network' : 'request');
+      },
+      finalizeErrorStatus: async ({ at, message, step, history, wroteLocal }) => {
+        logSyncDiagnostic('Sync diagnostic error', this.syncDiagnosticStartedAt, {
+          backend: this.backend,
+          step,
+          success: 'false',
+          error: message,
+        });
+        if (wroteLocal) {
+          await useTaskStore.getState().fetchData({ silent: true });
+        }
+        await applyLocalSyncStatus({
+          lastSyncAt: at,
+          lastSyncStatus: 'error',
+          lastSyncError: message,
+          lastSyncStats: undefined,
+          lastSyncHistory: history,
+        });
+      },
+      finalizeSuccess: async (mergedData, info) => {
+        // mergedData is exactly what the last writeLocal persisted, so refresh the
+        // store from it directly instead of re-reading the full dataset from SQLite.
+        const refreshStartedAt = Date.now();
+        await useTaskStore.getState().fetchData({ silent: true, preloadedData: mergedData });
+        logSyncDiagnostic('Sync diagnostic complete', this.syncDiagnosticStartedAt, {
+          backend: this.backend,
+          step: this.lastStep,
+          status: info.status,
+          success: 'true',
+          wroteLocal: String(info.wroteLocal),
+          refreshMs: String(Date.now() - refreshStartedAt),
+          ...buildSyncDataDiagnostics(mergedData),
+        });
+      },
+    };
+  }
+
+  /** Backend transport adapter for the core machine. Policy shared across
+   *  backends (sanitize/compare/skip, corrupted-WebDAV repair, pending-upload
+   *  assertion, server-merge follow-up) lives in core — this is IO only. */
+  private createBackendIO(): SyncBackendIO {
+    return {
+      getSyncUrl: () => this.syncUrl,
+      getCachedRemoteFingerprint: () => (
+        this.backend === 'cloud' && this.cloudProvider === CLOUD_PROVIDER_DROPBOX && this.dropboxLastRev
+          ? `dropbox:v1:rev=${this.dropboxLastRev}`
+          : null
+      ),
+      readRemote: async () => {
+        const backend = this.backend;
+        const webdavConfig = this.webdavConfig;
+        if (backend === 'webdav' && webdavConfig?.url) {
+          this.ensureWebdavSyncNotRateLimited();
+          try {
+            return await withRetry(
+              () =>
+                webdavGetJson<AppData>(webdavConfig.url, {
+                  ...getMobileWebDavRequestOptions(webdavConfig.allowInsecureHttp),
+                  username: webdavConfig.username,
+                  password: webdavConfig.password,
+                  timeoutMs: DEFAULT_SYNC_TIMEOUT_MS,
+                  fetcher: this.fetchWithAbort,
+                  allowWeakFingerprint: webdavConfig.allowWeakFingerprint,
+                }),
+              WEBDAV_READ_RETRY_OPTIONS
+            );
+          } catch (error) {
+            // The core machine maps invalid-JSON reads to the repair-write path;
+            // only genuine transport failures count toward the rate limiter.
+            if (!isWebdavInvalidJsonError(error)) {
+              this.handleWebdavRateLimit(error);
+            }
+            throw error;
+          }
+        }
+        const cloudConfig = this.cloudConfig;
+        if (backend === 'cloud' && cloudConfig?.url) {
+          return cloudGetJson<AppData>(cloudConfig.url, {
+            ...getMobileCloudRequestOptions(cloudConfig.allowInsecureHttp),
+            token: cloudConfig.token,
+            timeoutMs: DEFAULT_SYNC_TIMEOUT_MS,
+            fetcher: this.fetchWithAbort,
+          });
+        }
+        if (backend === 'cloud' && this.cloudProvider === CLOUD_PROVIDER_DROPBOX) {
+          const { data, rev } = await this.runDropboxOperation((accessToken) =>
+            downloadDropboxAppData(accessToken, this.fetchWithAbort)
+          );
+          await this.persistDropboxRev(rev);
+          return data;
+        }
+        if (backend === 'cloudkit') {
+          return readRemoteCloudKit({ signal: this.requestAbortController.signal });
+        }
+        const fileSyncPath = this.fileSyncPath;
+        if (!fileSyncPath) {
+          throw new Error('No sync folder configured');
+        }
+        return readSyncFile(fileSyncPath, { bookmark: this.fileSyncBookmark });
+      },
+      writeRemote: async (sanitized) => {
+        const backend = this.backend;
+        if (backend === 'webdav') {
+          const webdavConfig = this.webdavConfig;
+          if (!webdavConfig?.url) throw new Error('WebDAV URL not configured');
+          this.ensureWebdavSyncNotRateLimited();
+          let result: RemoteJsonWriteResult;
+          try {
+            result = await withRetry(
+              () =>
+                webdavPutJson(webdavConfig.url, sanitized, {
+                  ...getMobileWebDavRequestOptions(webdavConfig.allowInsecureHttp),
+                  username: webdavConfig.username,
+                  password: webdavConfig.password,
+                  timeoutMs: DEFAULT_SYNC_TIMEOUT_MS,
+                  fetcher: this.fetchWithAbort,
+                }),
+              WEBDAV_RETRY_OPTIONS
+            );
+          } catch (error) {
+            this.handleWebdavRateLimit(error);
+            throw error;
+          }
+          return normalizeRemoteWriteResult('webdav', result);
+        }
+        if (backend === 'cloud') {
+          if (this.cloudProvider === CLOUD_PROVIDER_DROPBOX) {
+            try {
+              const result = await this.runDropboxOperation((accessToken) =>
+                uploadDropboxAppData(accessToken, sanitized, this.dropboxLastRev, this.fetchWithAbort)
+              );
+              await this.persistDropboxRev(result.rev);
+              return;
+            } catch (error) {
+              if (error instanceof DropboxConflictError) {
+                // Another device wrote between readRemote and writeRemote; retry next cycle.
+                throw new SyncRemoteWriteConflict();
+              }
+              throw error;
+            }
+          }
+          const cloudConfig = this.cloudConfig;
+          if (!cloudConfig?.url) throw new Error('Self-hosted URL not configured');
+          const result = await cloudPutJson(cloudConfig.url, sanitized, {
+            ...getMobileCloudRequestOptions(cloudConfig.allowInsecureHttp),
+            token: cloudConfig.token,
+            timeoutMs: DEFAULT_SYNC_TIMEOUT_MS,
+            fetcher: this.fetchWithAbort,
+          });
+          return normalizeRemoteWriteResult('cloud', result);
+        }
+        if (backend === 'cloudkit') {
+          await writeRemoteCloudKit(sanitized, { signal: this.requestAbortController.signal });
+          return;
+        }
+        const fileSyncPath = this.fileSyncPath;
+        if (!fileSyncPath) throw new Error('No sync folder configured');
+        await writeSyncFile(fileSyncPath, sanitized, { bookmark: this.fileSyncBookmark });
+      },
+      readRemoteFingerprint: async () => {
+        const backend = this.backend;
+        const webdavConfig = this.webdavConfig;
+        if (backend === 'webdav' && webdavConfig?.url) {
+          this.ensureWebdavSyncNotRateLimited();
+          try {
+            const metadata = await withRetry(
+              () =>
+                webdavHeadFile(webdavConfig.url, {
+                  ...getMobileWebDavRequestOptions(webdavConfig.allowInsecureHttp),
+                  username: webdavConfig.username,
+                  password: webdavConfig.password,
+                  timeoutMs: DEFAULT_SYNC_TIMEOUT_MS,
+                  fetcher: this.fetchWithAbort,
+                }),
+              WEBDAV_READ_RETRY_OPTIONS
+            );
+            if (!metadata?.exists) return null;
+            return metadata.fingerprint;
+          } catch (error) {
+            this.handleWebdavRateLimit(error);
+            throw error;
+          }
+        }
+        const cloudConfig = this.cloudConfig;
+        if (backend === 'cloud' && this.cloudProvider === CLOUD_PROVIDER_SELF_HOSTED && cloudConfig?.url) {
+          const metadata = await cloudHeadJson(cloudConfig.url, {
+            ...getMobileCloudRequestOptions(cloudConfig.allowInsecureHttp),
+            token: cloudConfig.token,
+            timeoutMs: DEFAULT_SYNC_TIMEOUT_MS,
+            fetcher: this.fetchWithAbort,
+          });
+          if (!metadata?.exists) return null;
+          return metadata.fingerprint;
+        }
+        if (backend === 'cloud' && this.cloudProvider === CLOUD_PROVIDER_DROPBOX) {
+          const metadata = await this.runDropboxOperation((accessToken) =>
+            getDropboxAppDataMetadata(accessToken, this.fetchWithAbort)
+          );
+          this.dropboxLastRev = metadata.rev;
+          return metadata.rev ? `dropbox:v1:rev=${metadata.rev}` : null;
+        }
+        return null;
+      },
+      syncAttachments: async (data, helpers) => {
+        const backend = this.backend;
+        const webdavConfig = this.webdavConfig;
+        const cloudConfig = this.cloudConfig;
+        const fileSyncPath = this.fileSyncPath;
+        if (backend === 'webdav' && webdavConfig?.url) {
+          const baseSyncUrl = getBaseSyncUrl(webdavConfig.url);
+          return syncWebdavAttachments(data, webdavConfig, baseSyncUrl, this.requestAbortController.signal);
+        }
+        if (backend === 'cloudkit') {
+          return syncCloudKitAttachments(data, this.requestAbortController.signal);
+        }
+        if (backend === 'cloud' && this.cloudProvider === CLOUD_PROVIDER_SELF_HOSTED && cloudConfig?.url) {
+          const baseSyncUrl = getCloudBaseUrl(cloudConfig.url);
+          return syncCloudAttachments(data, cloudConfig, baseSyncUrl, {
+            assertCurrent: () => helpers.ensureLocalSnapshotFresh(),
+            signal: this.requestAbortController.signal,
+          });
+        }
+        if (backend === 'cloud' && this.cloudProvider === CLOUD_PROVIDER_DROPBOX) {
+          return syncDropboxAttachments(data, this.dropboxClientId, this.fetchWithAbort, {
+            signal: this.requestAbortController.signal,
+          });
+        }
+        if (backend === 'file' && fileSyncPath) {
+          return syncFileAttachments(data, fileSyncPath, this.requestAbortController.signal);
+        }
+        return null;
+      },
+    };
+  }
+
+  private releaseResources(): void {
+    if (activeMobileSyncAbortController === this.requestAbortController) {
+      activeMobileSyncAbortController = null;
+      activeMobileSyncAbortReason = null;
+    }
+    try {
+      this.networkSubscription?.remove?.();
+    } catch (error) {
+      logSyncWarning('Failed to unsubscribe network listener after sync', error);
+    }
+  }
+}
+
+// A follow-up cycle (requeued after mid-cycle edits or a lifecycle abort) waits at
+// least as long as the finished cycle took (capped at a minute) so slow devices get
+// breathing room for user interactions instead of back-to-back sync cycles (#766).
+const MIN_FOLLOW_UP_DELAY_MS = 1_000;
+const MAX_FOLLOW_UP_DELAY_MS = 60_000;
+
+const mobileSyncOrchestrator = createSyncOrchestrator<MobileSyncRequest | undefined, MobileSyncResult>({
+  getFollowUpDelayMs: (lastCycleDurationMs) => {
+    const delayMs = Math.min(Math.max(lastCycleDurationMs, MIN_FOLLOW_UP_DELAY_MS), MAX_FOLLOW_UP_DELAY_MS);
+    logSyncInfo('Sync follow-up scheduled', {
+      delayMs: String(delayMs),
+      lastCycleDurationMs: String(lastCycleDurationMs),
+    });
+    return delayMs;
+  },
+  runCycle: async (request, { requestFollowUp }) => {
+    const rawBackend = (await getCachedConfigValue(SYNC_BACKEND_KEY))?.trim() ?? null;
+    const backend: SyncBackend = getSupportedBackend(rawBackend);
+
+    if (backend === 'off') {
+      return { success: true };
+    }
+    if (await shouldSkipSyncForOfflineState(backend)) {
+      return buildOfflineSkipResult('network');
+    }
+
+    return new MobileSyncRun(backend, request, requestFollowUp).run();
+  },
+  onQueuedRunComplete: (queuedResult) => {
+    if (!queuedResult.success) {
+      logSyncWarning('[Mobile] Queued sync failed', queuedResult.error);
+    }
+  },
+  onQueuedRunError: (error) => {
+    logSyncWarning('[Mobile] Queued sync crashed', error);
+  },
+  onDrained: () => {
+    setMobileSyncActivityState('idle');
+  },
+});
+
+/** `manual` marks a user-initiated sync: it always runs the full read/merge cycle,
+ *  never the fast-check skip, so a stale cached fingerprint can't hide remote data. */
+export async function performMobileSync(
+  syncPathOverride?: string,
+  options?: { manual?: boolean }
+): Promise<MobileSyncResult> {
+  return mobileSyncOrchestrator.run({ syncPathOverride, manual: options?.manual });
+}
+
+export function abortMobileSync(): boolean {
+  if (!activeMobileSyncAbortController) return false;
+  activeMobileSyncAbortReason = 'lifecycle';
+  activeMobileSyncAbortController.abort();
+  return true;
+}
+
+export const __mobileSyncTestUtils = {
+  reset() {
+    mobileSyncOrchestrator.reset();
+    clearMobileSyncConfigCache();
+    mobileSyncActivityListeners.clear();
+    mobileSyncActivityState = 'idle';
+    webdavSyncRateLimitController.reset();
+    activeMobileSyncAbortController = null;
+    activeMobileSyncAbortReason = null;
+  },
+  getWebdavSyncBlockedUntil() {
+    return webdavSyncRateLimitController.getBlockedUntil();
+  },
+};

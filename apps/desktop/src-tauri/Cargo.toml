@@ -1,0 +1,67 @@
+[package]
+name = "mindwtr"
+version = "1.1.5"
+description = "A complete Getting Things Done (GTD) productivity system - Mind Like Water"
+authors = ["DongDong"]
+license = "AGPL-3.0-only"
+repository = "https://github.com/dongdongbh/Mindwtr"
+homepage = "https://dongdongbh.tech"
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+cc = "1.2"
+
+[dependencies]
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+log = "0.4"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-log = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = { version = "2", features = ["watch"] }
+tauri-plugin-global-shortcut = "2"
+# Mindwtr uses header/token authentication, not cookie sessions. Keeping the
+# plugin's default `cookies` feature would create `.cookies` under the OS app
+# cache on every launch, which breaks Windows portable mode (#855).
+tauri-plugin-http = { version = "2", default-features = false, features = ["rustls-tls", "http2", "charset", "macos-system-configuration"] }
+tauri-plugin-shell = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
+dirs = "5"
+rusqlite = { version = "0.31", features = ["bundled"] }
+keyring = "2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls-vendored"] }
+imap = "2.4"
+native-tls = "0.2"
+mail-parser = "0.11"
+hound = "3.5"
+whisper-rs = "0.16.0"
+cpal = "0.15"
+open = "5.3"
+time = { version = "0.3", features = ["formatting"] }
+base64 = "0.22"
+bzip2 = "0.5"
+rand = "0.8"
+sha2 = "0.10"
+notify = "8.2"
+tempfile = "3.23"
+tauri-plugin-autostart = "2.5.1"
+tar = "0.4"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = ["ApplicationModel", "Foundation", "Foundation_Collections", "Services_Store"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_Packaging_Appx", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = "0.11"
+webkit2gtk = "2"
+
+[features]
+default = []
+diagnostics = ["tauri/devtools"]

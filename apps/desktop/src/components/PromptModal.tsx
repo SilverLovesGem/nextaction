@@ -1,0 +1,182 @@
+import { useEffect, useId, useState, type MouseEvent } from 'react';
+import { useLanguage } from '../contexts/language-context';
+import { ModalPortal } from './ModalPortal';
+import { AutocompleteTextInput } from './ui/AutocompleteTextInput';
+import { Button } from './ui/Button';
+
+interface PromptModalProps {
+    isOpen: boolean;
+    title: string;
+    description?: string;
+    placeholder?: string;
+    defaultValue?: string;
+    suggestions?: readonly string[];
+    inputType?: 'text' | 'date' | 'datetime-local';
+    allowEmptyConfirm?: boolean;
+    browseLabel?: string;
+    onBrowse?: () => Promise<string | null>;
+    secondaryLabel?: string;
+    onSecondary?: (value: string) => void;
+    confirmLabel: string;
+    cancelLabel: string;
+    onConfirm: (value: string) => void;
+    onCancel: () => void;
+}
+
+export function PromptModal({
+    isOpen,
+    title,
+    description,
+    placeholder,
+    defaultValue,
+    suggestions,
+    inputType = 'text',
+    allowEmptyConfirm = false,
+    browseLabel,
+    onBrowse,
+    secondaryLabel,
+    onSecondary,
+    confirmLabel,
+    cancelLabel,
+    onConfirm,
+    onCancel,
+}: PromptModalProps) {
+    const { t } = useLanguage();
+    const [value, setValue] = useState(defaultValue ?? '');
+    const [hasInteracted, setHasInteracted] = useState(false);
+    const titleId = useId();
+    const descriptionId = useId();
+    const validationId = useId();
+
+    useEffect(() => {
+        if (isOpen) {
+            setValue(defaultValue ?? '');
+            setHasInteracted(false);
+        }
+    }, [isOpen, defaultValue]);
+    const canConfirm = allowEmptyConfirm || value.trim().length > 0;
+    const showValidation = !allowEmptyConfirm && hasInteracted && !canConfirm;
+
+    if (!isOpen) return null;
+
+    // Keep the input focused while clicking footer buttons: the blur would
+    // reveal the validation line and shift the buttons mid-click, so the
+    // mouseup lands elsewhere and the first click gets swallowed.
+    const keepInputFocus = (event: MouseEvent<HTMLButtonElement>) => event.preventDefault();
+
+    return (
+        <ModalPortal>
+        <div
+            className="fixed inset-0 bg-black/50 flex items-start justify-center pt-[20vh] z-50"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={titleId}
+            aria-describedby={description ? descriptionId : undefined}
+            onClick={onCancel}
+        >
+            <div
+                className="w-full max-w-md bg-popover text-popover-foreground rounded-xl border shadow-2xl overflow-hidden flex flex-col"
+                onClick={(e) => e.stopPropagation()}
+            >
+                <div className="px-4 py-3 border-b">
+                    <h3 id={titleId} className="font-semibold">{title}</h3>
+                    {description && (
+                        <p id={descriptionId} className="text-xs text-muted-foreground mt-1">
+                            {description}
+                        </p>
+                    )}
+                </div>
+                <div className="p-4 space-y-3">
+                    <AutocompleteTextInput
+                        autoFocus
+                        type={inputType}
+                        value={value}
+                        suggestions={suggestions ?? []}
+                        onChange={(next) => {
+                            setValue(next);
+                            if (!hasInteracted) {
+                                setHasInteracted(true);
+                            }
+                        }}
+                        onBlur={() => setHasInteracted(true)}
+                        onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                                e.preventDefault();
+                                onCancel();
+                            }
+                            if (e.key === 'Enter') {
+                                e.preventDefault();
+                                if (canConfirm) {
+                                    onConfirm(value);
+                                } else {
+                                    setHasInteracted(true);
+                                }
+                            }
+                        }}
+                        placeholder={placeholder}
+                        aria-invalid={showValidation}
+                        aria-describedby={showValidation ? validationId : undefined}
+                        className="w-full rounded-lg border border-border bg-card px-3 py-2 shadow-sm transition-colors focus:border-transparent focus:ring-2 focus:ring-primary"
+                    />
+                    {showValidation && (
+                        <p id={validationId} className="text-xs text-destructive">
+                            {t('common.validationRequired')}
+                        </p>
+                    )}
+                    <div className="flex justify-end gap-2">
+                        {browseLabel && onBrowse && (
+                            <Button
+                                variant="secondary"
+                                className="mr-auto"
+                                onMouseDown={keepInputFocus}
+                                onClick={() => {
+                                    void onBrowse().then((picked) => {
+                                        if (typeof picked === 'string' && picked) {
+                                            setValue(picked);
+                                            setHasInteracted(true);
+                                        }
+                                    });
+                                }}
+                            >
+                                {browseLabel}
+                            </Button>
+                        )}
+                        {secondaryLabel && onSecondary && (
+                            <Button
+                                variant="secondary"
+                                onMouseDown={keepInputFocus}
+                                onClick={() => {
+                                    if (canConfirm) {
+                                        onSecondary(value);
+                                    } else {
+                                        setHasInteracted(true);
+                                    }
+                                }}
+                                disabled={!canConfirm}
+                            >
+                                {secondaryLabel}
+                            </Button>
+                        )}
+                        <Button variant="secondary" onMouseDown={keepInputFocus} onClick={onCancel}>
+                            {cancelLabel}
+                        </Button>
+                        <Button
+                            onMouseDown={keepInputFocus}
+                            onClick={() => {
+                                if (canConfirm) {
+                                    onConfirm(value);
+                                } else {
+                                    setHasInteracted(true);
+                                }
+                            }}
+                            disabled={!canConfirm}
+                        >
+                            {confirmLabel}
+                        </Button>
+                    </div>
+                </div>
+            </div>
+        </div>
+        </ModalPortal>
+    );
+}
